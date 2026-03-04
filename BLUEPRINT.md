@@ -236,7 +236,29 @@ in `src/mcp_server/vendor/dsp_save_parser/`. This ensures reproducible builds.
 - Created `docs/INSTALLATION.md` installation guide
 - Test coverage: 65% overall, core modules 80%+ (excluding vendor code)
 
+### 2026-02-27: SCM Setup - Gap Analysis & Test Harness
+- Resurrected project after 2 months dormant
+- Updated all dependencies (fastmcp 0.2.x -> 3.0.2, websockets 12.x -> 16.0)
+- Confirmed zero breaking changes -- all 67 original tests pass unchanged
+- Created `tests/test_integration_harness.py` (34 new tests):
+  - Mock WebSocket server simulating BepInEx C# plugin
+  - C# MetricsSnapshot JSON schema compatibility tests
+  - Full pipeline: WebSocket -> RealTimeStream -> Router -> Analyzers
+  - Mock save data path validation
+  - Edge cases and robustness tests
+- Total: 101 tests passing in 2.07s
+- Created `PIPELINE.md` with comprehensive gap analysis
+- Identified 6 gaps between "code complete" and "actually works":
+  1. No consumptionRate in real-time data (C# plugin missing field)
+  2. Save file production rates hardcoded to zero
+  3. _merge_production_stats is a no-op
+  4. C# plugin never tested in-game (CRITICAL)
+  5. No real save file tested
+  6. WebSocket server binds to IPAddress.Any (security)
+- Documented concrete next steps with effort estimates
+
 ---
 
-**Last Updated**: 2024-12-26
-**Current Phase**: Phase 4 In Progress (CI/CD Complete, Documentation Pending)
+**Last Updated**: 2026-02-27
+**Current Phase**: Phase 4 In Progress (Gap Analysis Complete, Demo Readiness Pending)
+**See Also**: [PIPELINE.md](PIPELINE.md) for full gap analysis and demo readiness checklist

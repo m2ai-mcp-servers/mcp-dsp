@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import sys
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastmcp import FastMCP
@@ -12,6 +14,15 @@ from .tools.bottleneck_analyzer import BottleneckAnalyzer
 from .tools.power_analyzer import PowerAnalyzer
 from .tools.logistics_analyzer import LogisticsAnalyzer
 from .models.factory_state import FactoryState
+
+# Add parent src/ to path for agentic module
+_agentic_path = str(Path(__file__).parent.parent)
+if _agentic_path not in sys.path:
+    sys.path.insert(0, _agentic_path)
+
+from agentic.monitor import FactoryMonitor
+from agentic.advisor import SupplyChainAdvisor
+from agentic.forecaster import DemandForecaster
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -26,6 +37,11 @@ router = get_router()
 bottleneck_analyzer = BottleneckAnalyzer()
 power_analyzer = PowerAnalyzer()
 logistics_analyzer = LogisticsAnalyzer()
+
+# Initialize agentic layer
+factory_monitor = FactoryMonitor()
+supply_chain_advisor = SupplyChainAdvisor()
+demand_forecaster = DemandForecaster()
 
 
 async def _get_factory_state(
@@ -384,6 +400,203 @@ async def list_save_files() -> Dict[str, Any]:
         "files": files,
         "count": len(files),
     }
+
+
+@mcp.tool()
+async def get_recommendations(
+    planet_id: Optional[int] = None,
+    require_realtime: bool = False,
+) -> Dict[str, Any]:
+    """
+    Get ranked supply chain optimization recommendations.
+
+    Analyzes the current factory state for bottlenecks, power issues,
+    and logistics problems, then generates prioritized recommendations.
+
+    Each recommendation includes:
+    - priority (1-5, lower = more urgent)
+    - category (production/logistics/power)
+    - estimated impact
+    - implementation effort
+
+    Args:
+        planet_id: Specific planet to analyze (None = all planets)
+        require_realtime: Require real-time data (fail if game not connected)
+
+    Returns:
+        Ranked recommendations with implementation details
+    """
+    logger.info(f"Generating recommendations: planet={planet_id}")
+
+    try:
+        factory_state, source = await _get_factory_state(
+            force_realtime=require_realtime
+        )
+
+        # Run all analyzers to feed the advisor
+        bottleneck_results = await bottleneck_analyzer.analyze(
+            factory_state=factory_state,
+            planet_id=planet_id,
+        )
+        power_results = await power_analyzer.analyze(
+            factory_state=factory_state,
+            planet_id=planet_id,
+        )
+        logistics_results = await logistics_analyzer.analyze(
+            factory_state=factory_state,
+            planet_id=planet_id,
+        )
+
+        result = supply_chain_advisor.analyze(
+            factory_state=factory_state,
+            bottleneck_results=bottleneck_results,
+            power_results=power_results,
+            logistics_results=logistics_results,
+        )
+        result["data_source"] = source
+        return result
+
+    except ConnectionError as e:
+        return {
+            "error": "data_unavailable",
+            "message": str(e),
+            "suggestion": "Use connect_to_game to connect, or load_save_analysis for offline analysis.",
+        }
+    except Exception as e:
+        logger.exception("Error generating recommendations")
+        return {"error": "recommendation_failed", "message": str(e)}
+
+
+@mcp.tool()
+async def get_demand_forecast(
+    item_name: Optional[str] = None,
+    periods_ahead: int = 5,
+    require_realtime: bool = False,
+) -> Dict[str, Any]:
+    """
+    Get demand forecasts and stockout predictions for factory items.
+
+    Uses simple moving average and trend detection to predict future
+    demand. Flags items approaching stockout based on current inventory
+    and consumption rates.
+
+    Args:
+        item_name: Specific item to forecast (None = all tracked items)
+        periods_ahead: Number of periods to forecast ahead (default: 5)
+        require_realtime: Require real-time data (fail if game not connected)
+
+    Returns:
+        Demand forecasts with stockout warnings
+    """
+    logger.info(f"Generating demand forecast: item={item_name}, periods={periods_ahead}")
+
+    try:
+        factory_state, source = await _get_factory_state(
+            force_realtime=require_realtime
+        )
+
+        # Feed current consumption data into forecaster
+        import time
+        now = time.time()
+        storage_by_item: Dict[str, int] = {}
+        production_by_item: Dict[str, float] = {}
+
+        for planet in factory_state.planets.values():
+            for iname, metrics in planet.production.items():
+                demand_forecaster.add_data(iname, now, metrics.consumption_rate)
+                storage_by_item[iname] = (
+                    storage_by_item.get(iname, 0) + metrics.current_storage
+                )
+                production_by_item[iname] = (
+                    production_by_item.get(iname, 0.0) + metrics.production_rate
+                )
+
+        if item_name:
+            forecast = demand_forecaster.forecast_item(
+                item_name=item_name,
+                current_storage=storage_by_item.get(item_name, 0),
+                production_rate=production_by_item.get(item_name, 0.0),
+                periods_ahead=periods_ahead,
+            )
+            if forecast:
+                result: Dict[str, Any] = {
+                    "forecast": forecast.to_dict(),
+                    "data_source": source,
+                }
+            else:
+                result = {
+                    "error": "insufficient_data",
+                    "message": f"Not enough data points for {item_name}. "
+                              f"Need at least 2 observations.",
+                    "data_source": source,
+                }
+            return result
+        else:
+            result = demand_forecaster.forecast_all(
+                storage_by_item=storage_by_item,
+                production_by_item=production_by_item,
+                periods_ahead=periods_ahead,
+            )
+            result["data_source"] = source
+            return result
+
+    except ConnectionError as e:
+        return {
+            "error": "data_unavailable",
+            "message": str(e),
+            "suggestion": "Use connect_to_game to connect, or load_save_analysis for offline analysis.",
+        }
+    except Exception as e:
+        logger.exception("Error generating demand forecast")
+        return {"error": "forecast_failed", "message": str(e)}
+
+
+@mcp.tool()
+async def monitor_factory(
+    require_realtime: bool = False,
+) -> Dict[str, Any]:
+    """
+    Monitor factory for anomalies and return current alerts.
+
+    Takes a snapshot of the current factory state, checks for anomalies
+    (production stalled, power deficit, new bottlenecks), and returns
+    any active alerts.
+
+    Alerts are categorized by severity (info/warning/critical) and type
+    (production/power/logistics/efficiency).
+
+    Args:
+        require_realtime: Require real-time data (fail if game not connected)
+
+    Returns:
+        Current monitoring status with active alerts
+    """
+    logger.info("Running factory monitor check")
+
+    try:
+        factory_state, source = await _get_factory_state(
+            force_realtime=require_realtime
+        )
+
+        new_alerts = factory_monitor.check_anomalies(factory_state)
+
+        result = factory_monitor.get_status()
+        result["data_source"] = source
+        result["new_alerts_count"] = len(new_alerts)
+        if new_alerts:
+            result["new_alerts"] = [a.to_dict() for a in new_alerts]
+
+        return result
+
+    except ConnectionError as e:
+        return {
+            "error": "data_unavailable",
+            "message": str(e),
+            "suggestion": "Use connect_to_game to connect, or load_save_analysis for offline analysis.",
+        }
+    except Exception as e:
+        logger.exception("Error in factory monitoring")
+        return {"error": "monitor_failed", "message": str(e)}
 
 
 def main() -> None:

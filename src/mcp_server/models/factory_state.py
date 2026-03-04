@@ -2,8 +2,11 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 import logging
+
+if TYPE_CHECKING:
+    from ..utils.recipe_database import RecipeDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -318,11 +321,20 @@ class FactoryState:
 
     @staticmethod
     def _extract_assembler_metrics(factory_system: Any) -> List[AssemblerMetrics]:
-        """Extract assembler metrics from FactorySystem."""
+        """Extract assembler metrics from FactorySystem.
+
+        Calculates production rates from the recipe database and assembler speed.
+        DSP assemblers store speed as an integer where 10000 = 1x speed.
+        Input starvation and output blocking are detected from buffer states.
+        """
+        from ..utils.recipe_database import get_recipe_database
+
         assemblers: List[AssemblerMetrics] = []
 
         if not hasattr(factory_system, 'assemblerPool'):
             return assemblers
+
+        recipe_db = get_recipe_database()
 
         for assembler in factory_system.assemblerPool:
             if not hasattr(assembler, 'id') or assembler.id <= 0:
@@ -330,16 +342,71 @@ class FactoryState:
             if not hasattr(assembler, 'recipeId') or assembler.recipeId <= 0:
                 continue
 
-            # Calculate production rate from speed and time
-            # Note: Actual rate calculation needs recipe database
-            # For now, we store the raw values
+            recipe_id = int(assembler.recipeId)
+            recipe = recipe_db.get_recipe(recipe_id)
+
+            # Calculate production rate from recipe and assembler speed
+            # DSP assemblers store speed as int where 10000 = 1x multiplier
+            speed_multiplier = 1.0
+            raw_speed = getattr(assembler, 'speed', None)
+            if isinstance(raw_speed, (int, float)) and raw_speed > 0:
+                speed_multiplier = float(raw_speed) / 10000.0
+            else:
+                raw_speed = getattr(assembler, 'speedOverride', None)
+                if isinstance(raw_speed, (int, float)) and raw_speed > 0:
+                    speed_multiplier = float(raw_speed) / 10000.0
+
+            theoretical_max = 0.0
+            production_rate = 0.0
+            if recipe:
+                # Get building speed for this recipe's building type
+                building_speed = recipe_db.get_building_speed(recipe.building)
+                # Theoretical max = recipe rate * building speed
+                theoretical_max = recipe.items_per_minute(building_speed)
+                # Actual production = theoretical * assembler speed multiplier
+                production_rate = theoretical_max * speed_multiplier
+
+            # Detect input starvation from input buffer state
+            input_starved = False
+            raw_served = getattr(assembler, 'served', None)
+            raw_needs = getattr(assembler, 'needs', None)
+            if isinstance(raw_served, (list, tuple)) and isinstance(raw_needs, (list, tuple)):
+                # served/needs arrays track whether each input slot has items
+                try:
+                    if raw_needs and any(isinstance(n, (int, float)) and n > 0 for n in raw_needs):
+                        input_starved = any(
+                            (isinstance(s, (int, float)) and s == 0 and
+                             isinstance(n, (int, float)) and n > 0)
+                            for s, n in zip(raw_served, raw_needs)
+                        )
+                except (TypeError, ValueError):
+                    pass
+            # Fallback: if speed is explicitly set and very low, likely starved
+            if not input_starved and isinstance(getattr(assembler, 'speed', None), (int, float)):
+                if speed_multiplier < 0.3 and speed_multiplier > 0:
+                    input_starved = True
+
+            # Detect output blocking from output buffer
+            output_blocked = False
+            raw_produced = getattr(assembler, 'produced', None)
+            raw_max_output = getattr(assembler, 'productOutputMax', None)
+            if isinstance(raw_produced, (list, tuple)) and isinstance(raw_max_output, (list, tuple)):
+                try:
+                    output_blocked = any(
+                        (isinstance(p, (int, float)) and isinstance(m, (int, float))
+                         and p >= m and m > 0)
+                        for p, m in zip(raw_produced, raw_max_output)
+                    )
+                except (TypeError, ValueError):
+                    pass
+
             assemblers.append(AssemblerMetrics(
                 assembler_id=int(assembler.id),
-                recipe_id=int(assembler.recipeId),
-                production_rate=0.0,  # TODO: Calculate from recipe database
-                theoretical_max=0.0,   # TODO: Get from recipe database
-                input_starved=False,   # TODO: Detect from input buffer state
-                output_blocked=False,  # TODO: Detect from output buffer state
+                recipe_id=recipe_id,
+                production_rate=production_rate,
+                theoretical_max=theoretical_max,
+                input_starved=input_starved,
+                output_blocked=output_blocked,
             ))
 
         return assemblers
@@ -349,8 +416,118 @@ class FactoryState:
         planets: Dict[int, "PlanetState"],
         statistics: Any,
     ) -> None:
-        """Merge production statistics into planet states."""
-        # The statistics object contains FactoryProductionStat per factory
-        # This provides historical production/consumption data
-        # TODO: Implement full statistics integration
-        pass
+        """Merge production statistics into planet states.
+
+        The statistics object (GameStatData) contains:
+        - statistics.production (ProductionStatistics)
+          - factoryStatPool[] (FactoryProductionStat per factory)
+            - productPool[] (ProductStat per item)
+              - itemId: the item ID
+              - total[]: accumulated totals across time windows
+                - total[0]: produced (1-min window)
+                - total[1]: consumed (1-min window)
+                - total[2]: produced (10-min window)
+                - total[3]: consumed (10-min window)
+                - total[4]: produced (1-hour window)
+                - total[5]: consumed (1-hour window)
+                - total[6]: produced (total)
+                - total[7]: consumed (total)
+              - count[]: rolling time-series (7200 entries, 10s intervals)
+              - cursor[]: cursor positions per time window
+
+        We extract per-item production/consumption rates and merge them into
+        the planet.production dict.
+        """
+        from ..utils.recipe_database import get_recipe_database
+
+        if statistics is None:
+            return
+
+        # Navigate to ProductionStatistics
+        production_stats = None
+        if hasattr(statistics, 'production'):
+            production_stats = statistics.production
+        elif hasattr(statistics, 'statistics'):
+            production_stats = statistics.statistics
+        if production_stats is None:
+            return
+
+        factory_stat_pool = getattr(production_stats, 'factoryStatPool', None)
+        if factory_stat_pool is None or not isinstance(factory_stat_pool, (list, tuple)):
+            return
+
+        recipe_db = get_recipe_database()
+
+        # Map factory index to planet_id -- factories are in the same order as planets
+        planet_ids = sorted(planets.keys())
+
+        for factory_idx, factory_stat in enumerate(factory_stat_pool):
+            if factory_idx >= len(planet_ids):
+                break
+
+            planet_id = planet_ids[factory_idx]
+            planet = planets[planet_id]
+
+            product_pool = getattr(factory_stat, 'productPool', None)
+            if product_pool is None or not isinstance(product_pool, (list, tuple)):
+                continue
+
+            for product_stat in product_pool:
+                item_id_raw = getattr(product_stat, 'itemId', None)
+                if not isinstance(item_id_raw, (int,)) or item_id_raw <= 0:
+                    continue
+
+                item_id = int(item_id_raw)
+                item_name = recipe_db.get_item_name(item_id)
+
+                # Extract totals -- prefer 10-minute window for rate calculation
+                total = getattr(product_stat, 'total', None)
+                if total is None or not isinstance(total, (list, tuple)) or len(total) < 4:
+                    continue
+
+                # Use 10-minute window totals for more stable rates
+                # total[2] = produced in 10-min window, total[3] = consumed in 10-min window
+                produced_10min = 0
+                consumed_10min = 0
+                try:
+                    produced_10min = int(total[2]) if isinstance(total[2], (int, float)) else 0
+                    consumed_10min = int(total[3]) if isinstance(total[3], (int, float)) else 0
+                except (TypeError, ValueError, IndexError):
+                    pass
+
+                # Convert to per-minute rates (10-min window / 10)
+                production_rate = produced_10min / 10.0 if produced_10min > 0 else 0.0
+                consumption_rate = consumed_10min / 10.0 if consumed_10min > 0 else 0.0
+
+                # Get current storage from count array (last entry) or from total
+                current_storage = 0
+                count = getattr(product_stat, 'count', None)
+                if isinstance(count, (list, tuple)) and len(count) > 0:
+                    try:
+                        last_val = count[-1]
+                        if isinstance(last_val, (int, float)):
+                            current_storage = int(last_val)
+                    except (TypeError, ValueError, IndexError):
+                        pass
+
+                # Merge into planet production
+                if item_name in planet.production:
+                    # Update existing entry with stats data
+                    existing = planet.production[item_name]
+                    # Prefer stats rates if they're non-zero (more accurate than assembler calc)
+                    if production_rate > 0 or consumption_rate > 0:
+                        planet.production[item_name] = ItemMetrics(
+                            item_name=item_name,
+                            production_rate=production_rate,
+                            consumption_rate=consumption_rate,
+                            current_storage=max(existing.current_storage, current_storage),
+                        )
+                else:
+                    # Add new entry from stats
+                    if production_rate > 0 or consumption_rate > 0 or current_storage > 0:
+                        planet.production[item_name] = ItemMetrics(
+                            item_name=item_name,
+                            production_rate=production_rate,
+                            consumption_rate=consumption_rate,
+                            current_storage=current_storage,
+                        )
